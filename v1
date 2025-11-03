@@ -1,0 +1,866 @@
+# ---------- Importações ----------
+import numpy as np
+import pandas as pd
+import sympy
+import matplotlib.pyplot as plt
+from IPython.display import display, Markdown, clear_output
+import ipywidgets as widgets
+import io # Para ler o arquivo Excel
+# Certifique-se de ter 'openpyxl' instalado: pip install openpyxl
+
+# ---------- DataFrames Globais ----------
+# Armazena os dados das linhas/transformadores
+df_linhas = pd.DataFrame(columns=['De', 'Para', 'R (pu)', 'X (pu)', 'B (Mvar)', 'MVA Max'])
+# Armazena os dados das barras
+df_barras = pd.DataFrame(columns=['Nome', 'Tipo', 'V_mag (pu)', 'V_ang (graus)',
+                                  'Pg (MW)', 'Qg (Mvar)', 'Pl (MW)', 'Ql (Mvar)',
+                                  'Vb (kV)'])
+# Armazena a Ybus calculada
+Ybus_global = None
+
+# ---------- Funções auxiliares (Métodos Antigos) ----------
+def matriz_aumentada(A, y):
+    """Formata a matriz aumentada [A|y] para exibição."""
+    if y.ndim == 1:
+        y = y.reshape(-1, 1)
+    Ay = np.hstack([A, y])
+    linhas = []
+    for linha in Ay:
+        linhas.append(" | ".join([f"{v:8.4f}" for v in linha]))
+    return "\n".join(linhas)
+
+# ---------- Funções de Gráfico (Reutilizável) ----------
+def plotar_convergencia(df_steps, solucao_final, output_widget, is_complex=False):
+    """Gera e exibe um gráfico da convergência das variáveis."""
+    n = len(solucao_final)
+    iteracoes = df_steps["Iteração"]
+
+    with plt.style.context('seaborn-v0_8-whitegrid'):
+        # Cria dois subplots (Magnitude e Ângulo) se for complexo
+        if is_complex:
+            fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 8), dpi=100, sharex=True)
+            ax1.set_title("Convergência das Variáveis (Magnitude)", fontsize=14)
+            ax2.set_title("Convergência das Variáveis (Ângulo)", fontsize=14)
+            ax2.set_xlabel("Iteração", fontsize=12)
+            ax1.set_ylabel("Magnitude |V| (pu)", fontsize=12)
+            ax2.set_ylabel("Ângulo δ (graus)", fontsize=12)
+
+            sol_mag = np.abs(solucao_final)
+            sol_ang = np.angle(solucao_final, deg=True)
+
+            colors_mag = plt.cm.viridis(np.linspace(0, 0.8, n))
+            colors_ang = plt.cm.plasma(np.linspace(0, 0.8, n))
+
+            for i in range(n):
+                col_mag = f'|V{i+1}|'
+                col_ang = f'Ang(V{i+1})'
+                ax1.plot(iteracoes, pd.to_numeric(df_steps[col_mag], errors='coerce'), marker='o', linestyle='-', label=col_mag, color=colors_mag[i], markersize=4)
+                ax1.axhline(y=sol_mag[i], linestyle='--', color=colors_mag[i])
+                ax2.plot(iteracoes, pd.to_numeric(df_steps[col_ang], errors='coerce'), marker='s', linestyle='-', label=col_ang, color=colors_ang[i], markersize=4)
+                ax2.axhline(y=sol_ang[i], linestyle='--', color=colors_ang[i])
+
+            ax1.legend(loc='upper right')
+            ax2.legend(loc='upper right')
+
+        # Plotagem original para sistemas reais
+        else:
+            fig, ax = plt.subplots(figsize=(8, 5), dpi=100)
+            colors = plt.cm.viridis(np.linspace(0, 0.8, n))
+            for i in range(n):
+                col_name = f'x{i+1}'
+                dados_y = pd.to_numeric(df_steps[col_name], errors='coerce')
+                ax.plot(iteracoes, dados_y, marker='s', linestyle='-', label=col_name, color=colors[i], markersize=5)
+                ax.axhline(y=solucao_final[i], linestyle='--', label=f'{col_name} convergência', color=colors[i])
+
+            ax.set_xlabel("Iteração", fontsize=12)
+            ax.set_ylabel("Valor aproximado", fontsize=12)
+            ax.set_title("Convergência das Variáveis por Iteração", fontsize=14)
+            ax.legend()
+
+        plt.gca().spines['top'].set_visible(False)
+        plt.gca().spines['right'].set_visible(False)
+        plt.gca().xaxis.set_major_locator(plt.MaxNLocator(integer=True))
+
+        with output_widget:
+            plt.show(fig)
+        plt.close(fig)
+
+# ---------- MÉTODO 1: ELIMINAÇÃO DE GAUSS ----------
+def gauss_elimination_steps_adaptado(A, y):
+    n = len(A)
+    A = A.astype(float); y = y.astype(float)
+    steps = [f"### Passo 1: Matriz aumentada inicial [A|y]\n```\n{matriz_aumentada(A,y)}\n```"]
+    step = 2
+    for k in range(n - 1):
+        if abs(A[k, k]) < 1e-12:
+            steps.append(f"### ERRO\nO pivô A[{k+1},{k+1}] é zero.")
+            return "erro_pivo_zero", None, steps
+        for i in range(k + 1, n):
+            factor = A[i, k] / A[k, k]
+            A[i, k:] -= factor * A[k, k:]; y[i] -= factor * y[k]
+            steps.append(f"### Passo {step}: L{i+1} = L{i+1} - ({factor:.4f}) * L{k+1}\n```\n{matriz_aumentada(A,y)}\n```")
+            step += 1
+    steps.append(f"### Passo {step}: Forma triangular superior\n```\n{matriz_aumentada(A,y)}\n```"); step += 1
+    x = np.zeros(n)
+    for i in range(n - 1, -1, -1):
+        if abs(A[i, i]) < 1e-12:
+            return ("inconsistente" if abs(y[i]) > 1e-12 else "infinitas_solucoes"), None, steps
+        soma_ax = np.dot(A[i, i + 1:], x[i + 1:])
+        x[i] = (y[i] - soma_ax) / A[i, i]
+        steps.append(f"### Passo {step}: Substituição Regressiva: x[{i+1}] = {x[i]:.4f}"); step += 1
+    return "solucao_unica", x, steps
+
+# ---------- MÉTODO 2: JACOBI ----------
+def jacobi_method_steps(A, y, tol, max_iter):
+    n = len(A); A = A.astype(float); y = y.astype(float)
+    if np.any(np.diag(np.abs(A)) < 1e-12): return "erro_diag_zero", None, ["### ERRO\nElemento zero na diagonal principal."]
+    x = np.zeros(n); steps_data = []
+    for i in range(max_iter):
+        x_old = x.copy()
+        x = np.array([(y[k] - (np.dot(A[k, :k], x_old[:k]) + np.dot(A[k, k+1:], x_old[k+1:]))) / A[k, k] for k in range(n)])
+        error = np.linalg.norm(x - x_old, np.inf)
+        steps_data.append([i+1] + list(x) + [error])
+        if error < tol:
+            return "convergiu", x, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+    return "nao_convergiu", x, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+
+# ---------- MÉTODO 3: GAUSS-SEIDEL ----------
+def gauss_seidel_method_steps(A, y, tol, max_iter):
+    n = len(A); A = A.astype(float); y = y.astype(float)
+    if np.any(np.diag(np.abs(A)) < 1e-12): return "erro_diag_zero", None, ["### ERRO\nElemento zero na diagonal principal."]
+    x = np.zeros(n); steps_data = []
+    for i in range(max_iter):
+        x_old = x.copy()
+        for k in range(n):
+            x[k] = (y[k] - (np.dot(A[k, :k], x[:k]) + np.dot(A[k, k+1:], x_old[k+1:]))) / A[k, k]
+        error = np.linalg.norm(x - x_old, np.inf)
+        steps_data.append([i+1] + list(x) + [error])
+        if error < tol:
+            return "convergiu", x, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+    return "nao_convergiu", x, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+
+# ---------- MÉTODO 4: NEWTON-RAPHSON ----------
+def newton_raphson_method_steps(funcoes_f_str, y_vetor, x0, tol, max_iter):
+    n = len(funcoes_f_str)
+    y = np.array(y_vetor, dtype=float)
+
+    try:
+        variaveis = sympy.symbols(f'x1:{n+1}')
+        funcoes_sym = [sympy.sympify(f) for f in funcoes_f_str]
+        f_sym = sympy.Matrix(funcoes_sym)
+        J_sym = f_sym.jacobian(variaveis)
+    except (sympy.SympifyError, SyntaxError) as e:
+        return "erro_parse", None, [f"### ERRO DE SINTAXE\nNão foi possível interpretar as equações. Verifique a sintaxe.\nDetalhe: {e}"]
+
+    try:
+        f_num = sympy.lambdify(variaveis, f_sym, 'numpy')
+        J_num = sympy.lambdify(variaveis, J_sym, 'numpy')
+    except Exception as e:
+        return "erro_lambdify", None, [f"### ERRO INTERNO\nFalha ao converter expressões simbólicas para numéricas.\nDetalhe: {e}"]
+
+    x_k = np.array(x0, dtype=float)
+    steps_data = []
+
+    for i in range(max_iter):
+        try:
+            f_val = f_num(*x_k).flatten()
+            J_val = J_num(*x_k)
+
+            if abs(np.linalg.det(J_val)) < 1e-12:
+                df = pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+                return "erro_singular", x_k, df
+
+            mismatch = y - f_val
+            delta_x = np.linalg.solve(J_val, mismatch)
+            x_k_novo = x_k + delta_x
+
+            if not np.all(np.isfinite(x_k_novo)):
+                steps_data.append([i + 1] + list(x_k_novo) + [np.inf])
+                df = pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+                return "erro_nan", x_k_novo, df
+
+            error = np.linalg.norm(delta_x, np.inf)
+            steps_data.append([i+1] + list(x_k_novo) + [error])
+            x_k = x_k_novo
+
+            if error < tol:
+                return "convergiu", x_k, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+
+        except (np.linalg.LinAlgError, ValueError) as e:
+             return "erro_numerico", x_k, [f"### ERRO NUMÉRICO\nOcorreu um erro durante o cálculo na iteração {i+1}.\nDetalhe: {e}"]
+
+    return "nao_convergiu", x_k, pd.DataFrame(steps_data, columns=["Iteração"] + [f"x{j+1}" for j in range(n)] + ["Erro"])
+
+# ---------- MÉTODO 5: FLUXO DE POTÊNCIA (GAUSS-JACOBI) (NOVO) ----------
+def fluxo_gauss_jacobi(Ybus, barras_data, sb_base, tol, max_iter):
+    """
+    Resolve o fluxo de potência pelo método de Gauss-Jacobi (conforme PDF).
+    'barras_data' é uma lista de dicionários, um para cada barra.
+    """
+    n = len(barras_data)
+    V = np.zeros(n, dtype=complex)
+
+    # Map 'Tipo' para Slack, PV, PQ
+    # 0 = Slack (Referência), 1 = PV, 2 = PQ
+    tipos_barra = np.zeros(n, dtype=int)
+
+    # Inicializa V, P_spec, Q_spec
+    for i, barra in enumerate(barras_data):
+        V[i] = barra['V_mag'] * np.exp(1j * np.deg2rad(barra['V_ang']))
+        barra['P_spec'] = (barra['Pg'] - barra['Pl']) / sb_base
+        barra['Q_spec'] = (barra['Qg'] - barra['Ql']) / sb_base
+
+        if barra['Tipo'].lower() == 'referência':
+            tipos_barra[i] = 0
+        elif barra['Tipo'].lower() == 'pv':
+            tipos_barra[i] = 1
+        else: # PQ
+            tipos_barra[i] = 2
+
+    V_inicial = V.copy()
+    steps_data = []
+
+    # Cabeçalhos para o DataFrame de passos
+    cols_v_mag = [f'|V{i+1}|' for i in range(n)]
+    cols_v_ang = [f'Ang(V{i+1})' for i in range(n)]
+    cols_q_calc = [f'Q_calc{i+1}' for i in range(n)]
+    step_cols = ["Iteração"] + cols_v_mag + cols_v_ang + ["Erro"] + cols_q_calc
+
+    for i in range(max_iter):
+        V_old = V.copy()
+        Q_calc_iter = np.zeros(n)
+
+        for k in range(n):
+            # Barra Slack: V fica constante
+            if tipos_barra[k] == 0:
+                V[k] = V_inicial[k]
+                continue
+
+            # Soma de Y_kj * V_j (para j != k), usando V_old
+            soma_YV = np.dot(Ybus[k, :k], V_old[:k]) + np.dot(Ybus[k, k+1:], V_old[k+1:])
+
+            # Barra PV: P é especificado, V_mag é especificado
+            if tipos_barra[k] == 1:
+                # 1. Calcular Qk^(i) usando V^(i) (V_old)
+                # S_k = V_k * I_k^* = V_k * (Y_bus * V)^*
+                I_k_conj = np.conj(np.dot(Ybus[k, :], V_old))
+                S_calc = V_old[k] * I_k_conj
+                Q_calc = -S_calc.imag
+                Q_calc_iter[k] = Q_calc * sb_base # Salva em Mvar
+
+                # 2. Calcular V_k^(i+1) usando P_spec e Q_calc^(i)
+                # [cite_start]Fórmula de Gauss-Jacobi (PQ) [cite: 306]
+                V_temp = (1.0 / Ybus[k, k]) * ( (barras_data[k]['P_spec'] - 1j*Q_calc) / np.conj(V_old[k]) - soma_YV )
+
+                # 3. Ajustar V_k^(i+1) para manter V_spec (só atualiza o ângulo)
+                V[k] = barras_data[k]['V_mag'] * (V_temp / np.abs(V_temp))
+
+            # Barra PQ: P e Q são especificados
+            elif tipos_barra[k] == 2:
+                P_spec = barras_data[k]['P_spec']
+                Q_spec = barras_data[k]['Q_spec']
+
+                # [cite_start]Fórmula de Gauss-Jacobi (PQ) [cite: 306]
+                V[k] = (1.0 / Ybus[k, k]) * ( (P_spec - 1j*Q_spec) / np.conj(V_old[k]) - soma_YV )
+
+        # Calcular erro (máxima mudança em V)
+        error = np.linalg.norm(V - V_old, np.inf)
+
+        # Log dos dados
+        step_data_row = [i + 1]
+        step_data_row.extend(np.abs(V))
+        step_data_row.extend(np.angle(V, deg=True))
+        step_data_row.append(error)
+        step_data_row.extend(Q_calc_iter)
+        steps_data.append(step_data_row)
+
+        # Checar convergência
+        if error < tol:
+            return "convergiu", V, pd.DataFrame(steps_data, columns=step_cols)
+
+    return "nao_convergiu", V, pd.DataFrame(steps_data, columns=step_cols)
+
+
+# ---------- Interface Gráfica Unificada ----------
+ordem_box = widgets.BoundedIntText(value=2, min=1, max=50, step=1, description='Nº de Barras (N):', style={'description_width':'initial'})
+output_interface = widgets.Output()
+
+def criar_interface(n):
+    with output_interface:
+        clear_output(wait=True)
+        global df_linhas, df_barras, Ybus_global # Usa os DataFrames globais
+
+        # --- Widgets Comuns ---
+        metodo_dropdown = widgets.Dropdown(
+            options=['Eliminação de Gauss',
+                     'Jacobi',
+                     'Gauss-Seidel',
+                     'Newton-Raphson',
+                     'Fluxo de Potência (Setup)',
+                     'Fluxo de Potência (Gauss-Jacobi)',
+                     'Carregar Dados (Excel)'],
+            value='Fluxo de Potência (Setup)',
+            description='Método:',
+            style={'description_width':'initial'}
+        )
+        erro_box = widgets.FloatText(value=1e-5, description='Tolerância (ε):', style={'description_width':'initial'})
+        max_iter_box = widgets.IntText(value=50, description='Max. Iterações:', style={'description_width':'initial'})
+        iterative_params_box = widgets.HBox([erro_box, max_iter_box])
+
+        # --- WIDGETS PARA SISTEMAS LINEARES (A, y) ---
+        camposA = [[widgets.FloatText(value=0.0, layout=widgets.Layout(width="70px")) for _ in range(n)] for _ in range(n)]
+        camposY_linear = [widgets.FloatText(value=0.0, layout=widgets.Layout(width="70px")) for _ in range(n)]
+        header_A = [widgets.Label(f'x{j+1}', layout=widgets.Layout(width="70px", justify_content="center")) for j in range(n)]
+        header_row = widgets.HBox([widgets.Label("", layout=widgets.Layout(width="30px"))] + header_A + [widgets.Label("|"), widgets.Label("y", layout=widgets.Layout(width="70px", justify_content="center"))])
+        linhas_A = [widgets.HBox([widgets.Label(str(i+1), layout=widgets.Layout(width="30px", justify_content="center"))] + camposA[i] + [widgets.Label("|"), camposY_linear[i]]) for i in range(n)]
+        titulo_linear = widgets.HTML("<h4>Sistema Linear Ax = y</h4>")
+        grid_linear = widgets.VBox([titulo_linear, header_row] + linhas_A)
+
+        # --- WIDGETS PARA NEWTON-RAPHSON (f(x) = y) ---
+        titulo_newton = widgets.HTML("<h4>Sistema Não-Linear f(x) = y</h4>")
+        instrucoes_newton = widgets.HTML("<p>Use as variáveis <code>x1, x2, ...</code> e operadores Python (ex: <code>x1**2</code> para x1²).</p>")
+        camposF = [widgets.Text(placeholder=f'f{i+1}(x1...)', layout=widgets.Layout(width="60%")) for i in range(n)]
+        camposY_newton = [widgets.FloatText(value=0.0, layout=widgets.Layout(width="100px")) for i in range(n)]
+        newton_rows = [widgets.HBox([camposF[i], widgets.Label("=", layout=widgets.Layout(justify_content="center")), camposY_newton[i]]) for i in range(n)]
+        camposX0 = [widgets.FloatText(value=0.0, description=f'x{i+1} inicial:', layout=widgets.Layout(width="150px")) for i in range(n)]
+        grid_newton = widgets.VBox([titulo_newton, instrucoes_newton] + newton_rows + [widgets.HTML("<hr><h4>Chute Inicial (X₀)</h4>")] + camposX0)
+
+        # --- WIDGETS PARA FLUXO DE POTÊNCIA (Setup) ---
+
+        # 0. Valores de Base
+        titulo_bases = widgets.HTML("<h4>Valores de Base do Sistema</h4>")
+        sb_base = widgets.FloatText(value=100.0, description='Potência Base (Sb) MVA:', style={'description_width':'initial'})
+        grid_bases = widgets.VBox([titulo_bases, sb_base])
+
+        # 1. Definição das Barras (NOVO: Acordeão com dados de fluxo)
+        titulo_barras = widgets.HTML("<hr><h4>1. Definição das Barras</h4>")
+
+        # Listas para guardar todos os widgets de barra
+        campos_nomes_barras = []
+        campos_tipos_barras = []
+        campos_V_mag = []
+        campos_V_ang = []
+        campos_Pg = []
+        campos_Qg = []
+        campos_Pl = []
+        campos_Ql = []
+        campos_Vb_kV = []
+
+        accordion_children = []
+
+        # Popula os campos se df_barras global tiver dados
+        populando_barras_global = (not df_barras.empty and len(df_barras) == n)
+
+        for i in range(n):
+            # Pega valores do DF global ou usa padrão
+            if populando_barras_global:
+                row = df_barras.iloc[i]
+                nome_val, tipo_val = row.get('Nome', f'Barra {i+1}'), row.get('Tipo', 'PQ')
+                vm_val, va_val = row.get('V_mag (pu)', 1.0), row.get('V_ang (graus)', 0.0)
+                pg_val, qg_val = row.get('Pg (MW)', 0.0), row.get('Qg (Mvar)', 0.0)
+                pl_val, ql_val = row.get('Pl (MW)', 0.0), row.get('Ql (Mvar)', 0.0)
+                vb_val = row.get('Vb (kV)', 138.0)
+            else:
+                nome_val, tipo_val = f'Barra {i+1}', 'PQ'
+                vm_val, va_val = 1.0, 0.0
+                pg_val, qg_val, pl_val, ql_val, vb_val = 0.0, 0.0, 0.0, 0.0, 138.0
+                if i == 0: tipo_val = 'Referência' # Padrão
+
+            # Cria os widgets para a barra i
+            w_nome = widgets.Text(value=nome_val, description='Nome:', style={'description_width':'initial'})
+            w_tipo = widgets.Dropdown(options=['PQ', 'PV', 'Referência'], value=tipo_val, description='Tipo:', style={'description_width':'initial'})
+            w_vmag = widgets.FloatText(value=vm_val, description='V (pu):', layout=widgets.Layout(width="180px"))
+            w_vang = widgets.FloatText(value=va_val, description='Ângulo (graus):', layout=widgets.Layout(width="180px"))
+            w_pg = widgets.FloatText(value=pg_val, description='Pg (MW):', layout=widgets.Layout(width="180px"))
+            w_qg = widgets.FloatText(value=qg_val, description='Qg (Mvar):', layout=widgets.Layout(width="180px"))
+            w_pl = widgets.FloatText(value=pl_val, description='Pl (MW):', layout=widgets.Layout(width="180px"))
+            w_ql = widgets.FloatText(value=ql_val, description='Ql (Mvar):', layout=widgets.Layout(width="180px"))
+            w_vb = widgets.FloatText(value=vb_val, description='Vb (kV):', layout=widgets.Layout(width="180px"))
+
+            # Adiciona às listas globais (para leitura no 'resolver')
+            campos_nomes_barras.append(w_nome)
+            campos_tipos_barras.append(w_tipo)
+            campos_V_mag.append(w_vmag)
+            campos_V_ang.append(w_vang)
+            campos_Pg.append(w_pg)
+            campos_Qg.append(w_qg)
+            campos_Pl.append(w_pl)
+            campos_Ql.append(w_ql)
+            campos_Vb_kV.append(w_vb)
+
+            # Monta a VBox para o Acordeão
+            box_barra_i = widgets.VBox([
+                w_nome, w_tipo, w_vb,
+                widgets.HBox([w_vmag, w_vang]),
+                widgets.HBox([w_pg, w_qg]),
+                widgets.HBox([w_pl, w_ql])
+            ])
+            accordion_children.append(box_barra_i)
+
+        # Cria o Acordeão
+        accordion_barras = widgets.Accordion(children=accordion_children)
+        for i in range(n):
+            accordion_barras.set_title(i, f'Barra {i+1}: {campos_nomes_barras[i].value}')
+
+        # Handler para atualizar os títulos do acordeão se o nome mudar
+        def update_accordion_title(change, index):
+            accordion_barras.set_title(index, f'Barra {index+1}: {change["new"]}')
+
+        for i, campo_nome in enumerate(campos_nomes_barras):
+            campo_nome.observe(lambda change, idx=i: update_accordion_title(change, idx), 'value')
+
+        grid_barras = widgets.VBox([titulo_barras, accordion_barras])
+
+        # 2. Definição das Linhas (De-Para)
+        titulo_linhas = widgets.HTML("<hr><h4>2. Definição das Linhas/Transformadores</h4>")
+        nomes_barras_list = [f.value for f in campos_nomes_barras]
+
+        linha_de = widgets.Dropdown(options=nomes_barras_list, description='De:', style={'description_width':'initial'})
+        linha_para = widgets.Dropdown(options=nomes_barras_list, description='Para:', style={'description_width':'initial'})
+
+        linha_r = widgets.FloatText(value=0.0, description='R (pu):', layout=widgets.Layout(width="150px"))
+        linha_x = widgets.FloatText(value=0.0, description='X (pu):', layout=widgets.Layout(width="150px"))
+        # --- ALTERADO: de B(pu) para B(Mvar) ---
+        linha_b = widgets.FloatText(value=0.0, description='B (Mvar):', layout=widgets.Layout(width="150px"))
+        linha_mva = widgets.FloatText(value=0.0, description='MVA Max:', layout=widgets.Layout(width="150px"))
+
+        btn_add_linha = widgets.Button(description="Adicionar Linha", button_style="primary", icon="plus")
+        btn_clear_linhas = widgets.Button(description="Limpar Tabela", button_style="danger", icon="trash")
+        output_tabela_linhas = widgets.Output()
+
+        # Handler para atualizar os dropdowns 'De' e 'Para'
+        def update_dropdown_names(change):
+            new_names = [c.value for c in campos_nomes_barras]
+            linha_de.options = new_names
+            linha_para.options = new_names
+            # Atualiza também os títulos do acordeão
+            for i, nome in enumerate(new_names):
+                accordion_barras.set_title(i, f'Barra {i+1}: {nome}')
+
+        for campo_nome in campos_nomes_barras:
+            campo_nome.observe(update_dropdown_names, 'value')
+
+        # Handler para adicionar a linha ao DataFrame
+        def add_linha_table(b):
+            global df_linhas
+            nova_linha = {
+                'De': linha_de.value,
+                'Para': linha_para.value,
+                'R (pu)': linha_r.value,
+                'X (pu)': linha_x.value,
+                'B (Mvar)': linha_b.value, # --- ALTERADO ---
+                'MVA Max': linha_mva.value
+            }
+            df_linhas.loc[len(df_linhas)] = nova_linha
+            with output_tabela_linhas:
+                clear_output(wait=True)
+                display(Markdown("### Tabela de Linhas/Transformadores"))
+                display(Markdown(df_linhas.to_markdown(index=False)))
+
+        # Handler para limpar o DataFrame
+        def clear_linhas_table(b):
+            global df_linhas, Ybus_global
+            df_linhas = pd.DataFrame(columns=df_linhas.columns)
+            Ybus_global = None # Limpa Ybus se as linhas mudarem
+            with output_tabela_linhas:
+                clear_output(wait=True)
+                display(Markdown("### Tabela de Linhas/Transformadores"))
+                display(Markdown("Tabela de linhas limpa. Ybus foi resetada."))
+
+        btn_add_linha.on_click(add_linha_table)
+        btn_clear_linhas.on_click(clear_linhas_table)
+
+        # Exibe a tabela de linhas se ela já existir (vinda do Excel)
+        with output_tabela_linhas:
+            display(Markdown("### Tabela de Linhas/Transformadores"))
+            if df_linhas.empty:
+                display("Nenhuma linha adicionada.")
+            else:
+                display(Markdown(df_linhas.to_markdown(index=False)))
+
+        grid_linhas_input = widgets.VBox([
+            titulo_linhas,
+            widgets.HBox([linha_de, linha_para]),
+            widgets.HBox([linha_r, linha_x, linha_b, linha_mva]),
+            widgets.HBox([btn_add_linha, btn_clear_linhas])
+        ])
+
+        # --- SEÇÃO: Cálculo da Matriz Ybus ---
+        btn_calc_ybus = widgets.Button(description="Calcular Matriz Ybus", button_style="info", icon="calculator")
+        output_ybus = widgets.Output()
+
+        def calcular_ybus(b):
+            """Calcula e exibe a Matriz de Admitância (Ybus)"""
+            output_ybus.clear_output()
+            with output_ybus:
+                try:
+                    global df_linhas, Ybus_global
+                    n_barras = ordem_box.value
+                    nomes_barras = [c.value for c in campos_nomes_barras]
+                    bus_map = {nome: i for i, nome in enumerate(nomes_barras)}
+
+                    Sb = sb_base.value
+                    if Sb <= 0:
+                         display(Markdown(f"### ❌ ERRO\nPotência Base (Sb) deve ser maior que zero."))
+                         return
+
+                    Ybus = np.zeros((n_barras, n_barras), dtype=complex)
+
+                    if df_linhas.empty:
+                        display(Markdown("Nenhuma linha foi adicionada. A Matriz Ybus é zero."))
+                        Ybus_global = Ybus
+                        return
+
+                    for _, row in df_linhas.iterrows():
+                        R_pu = row['R (pu)']
+                        X_pu = row['X (pu)']
+                        B_mvar = row['B (Mvar)'] # --- ALTERADO ---
+                        de_nome = row['De']
+                        para_nome = row['Para']
+
+                        if de_nome not in bus_map or para_nome not in bus_map:
+                            display(Markdown(f"### ❌ ERRO\nNomes de barra '{de_nome}' ou '{para_nome}' na tabela não correspondem aos nomes definidos na Seção 1."))
+                            Ybus_global = None
+                            return
+
+                        k = bus_map[de_nome]
+                        j = bus_map[para_nome]
+
+                        if R_pu == 0 and X_pu == 0:
+                            display(Markdown(f"### ❌ ERRO\nLinha '{de_nome}'-'{para_nome}' tem R=0 e X=0. Impedância em série nula (divisão por zero)."))
+                            Ybus_global = None
+                            return
+
+                        Z_series = R_pu + 1j * X_pu
+                        y_series = 1.0 / Z_series
+
+                        # --- ALTERADO: Converte B de Mvar para pu ---
+                        B_pu = B_mvar / Sb
+                        y_shunt = 1j * B_pu / 2.0 # Shunt de meia linha
+
+                        Ybus[k, j] -= y_series
+                        Ybus[j, k] -= y_series
+                        Ybus[k, k] += (y_series + y_shunt)
+                        Ybus[j, j] += (y_series + y_shunt)
+
+                    display(Markdown("### Matriz de Admitância (Ybus) Calculada (G + jB)"))
+
+                    def format_complex_gjb(c):
+                        return f"{c.real:8.4f} {c.imag:+8.4f}j"
+
+                    df_ybus = pd.DataFrame(Ybus, index=nomes_barras, columns=nomes_barras)
+                    df_ybus_formatted = df_ybus.map(format_complex_gjb)
+
+                    # Salva a matriz calculada globalmente
+                    Ybus_global = Ybus
+
+                    display(Markdown(df_ybus_formatted.to_markdown()))
+                    display(Markdown("✅ *Matriz Ybus armazenada para o cálculo do fluxo de potência.*"))
+
+                except Exception as e:
+                    Ybus_global = None
+                    display(Markdown(f"## ❌ ERRO INESPERADO no cálculo da Ybus\n**Detalhe:** {e}"))
+
+        btn_calc_ybus.on_click(calcular_ybus)
+
+        grid_fluxo_potencia = widgets.VBox([
+            grid_bases,
+            grid_barras,
+            grid_linhas_input,
+            output_tabela_linhas,
+            btn_calc_ybus,
+            output_ybus
+        ])
+
+        # --- WIDGETS PARA CARREGAR EXCEL (NOVO) ---
+        file_upload_widget = widgets.FileUpload(
+            accept='.xlsx',
+            multiple=False,
+            description='Carregar Excel (.xlsx)'
+        )
+        output_excel = widgets.Output()
+
+        def on_file_upload(change):
+            """Lê o arquivo Excel e atualiza os DataFrames globais."""
+            if not change['new']:
+                return
+
+            uploaded_file = change['new'][0]
+            content = uploaded_file['content']
+
+            with output_excel:
+                clear_output(wait=True)
+                display(Markdown("Lendo arquivo..."))
+                try:
+                    global df_barras, df_linhas, ordem_box
+
+                    df_b_raw = pd.read_excel(io.BytesIO(content), sheet_name='Barras')
+                    df_r_raw = pd.read_excel(io.BytesIO(content), sheet_name='Ramos')
+
+                    # Mapeamento de colunas (Excel -> DataFrame Interno)
+                    mapa_barras = {
+                        'Nome': 'Nome', 'Tipo': 'Tipo', 'V': 'V_mag (pu)', 'A': 'V_ang (graus)',
+                        'Pg': 'Pg (MW)', 'Qg': 'Qg (Mvar)', 'Pl': 'Pl (MW)', 'Ql': 'Ql (Mvar)',
+                        # Vb (kV) não está na sua especificação de Excel, será preenchido com 0 (padrão)
+                    }
+                    mapa_ramos = {
+                        'De': 'De', 'Para': 'Para', 'R(pu)': 'R (pu)', 'X(pu)': 'X (pu)',
+                        'B (Mvar)': 'B (Mvar)' # Assume que a coluna B já é Mvar
+                    }
+
+                    # Preenche Vb (kV) com 0 como placeholder
+                    df_b_raw['Vb (kV)'] = 0.0
+
+                    df_barras = df_b_raw.rename(columns=mapa_barras)
+                    df_barras = df_barras[df_barras_.columns] # Garante a ordem
+
+                    # Adiciona MVA Max (não especificado) com 0
+                    df_r_raw['MVA Max'] = 0.0
+                    df_linhas = df_r_raw.rename(columns=mapa_ramos)
+                    df_linhas = df_linhas[df_linhas_.columns] # Garante a ordem
+
+                    display(Markdown("✅ **Dados carregados com sucesso!**"))
+                    display(Markdown("### Dados de Barras"))
+                    display(df_barras)
+                    display(Markdown("### Dados de Ramos"))
+                    display(df_linhas)
+
+                    display(Markdown(f"\n*Atualizando interface para {len(df_barras)} barras...*"))
+                    # Isso irá disparar 'atualizar_interface' e recriar a UI
+                    # com os dados pré-populados.
+                    ordem_box.value = len(df_barras)
+
+                except Exception as e:
+                    display(Markdown(f"## ❌ ERRO AO LER EXCEL\nVerifique se o arquivo contém as abas 'Barras' e 'Ramos' e se as colunas estão corretas.\n**Detalhe:** {e}"))
+                    # Reseta os DFs
+                    df_barras = pd.DataFrame(columns=df_barras.columns)
+                    df_linhas = pd.DataFrame(columns=df_linhas.columns)
+
+        file_upload_widget.observe(on_file_upload, names='value')
+
+        grid_excel_upload = widgets.VBox([
+            widgets.HTML("<h4>Carregar Dados do Sistema (Excel)</h4>"),
+            widgets.HTML("<p>O arquivo deve conter duas abas: '<b>Barras</b>' e '<b>Ramos</b>'.<br>"
+                         "<b>Barras:</b> Num, Nome, Tipo, V, A, Pg, Qg, Pl, Ql<br>"
+                         "<b>Ramos:</b> De, Para, R(pu), X(pu), B (Mvar)</p>"),
+            file_upload_widget,
+            output_excel
+        ])
+
+
+        # --- Lógica de Visibilidade da Interface ---
+        botao = widgets.Button(description="Resolver Sistema", button_style="success")
+        output_res = widgets.Output() # Saída principal
+
+        def on_method_change(change):
+            metodo_selecionado = change['new']
+
+            # Esconde tudo
+            grid_linear.layout.display = 'none'
+            grid_newton.layout.display = 'none'
+            grid_fluxo_potencia.layout.display = 'none'
+            grid_excel_upload.layout.display = 'none'
+            iterative_params_box.layout.visibility = 'hidden'
+            botao.layout.display = 'none'
+            output_res.clear_output() # Limpa resultados ao trocar
+
+            if metodo_selecionado == 'Newton-Raphson':
+                grid_newton.layout.display = 'block'
+                iterative_params_box.layout.visibility = 'visible'
+                botao.description = "Resolver Sistema"
+                botao.layout.display = 'block'
+            elif metodo_selecionado in ['Jacobi', 'Gauss-Seidel']:
+                grid_linear.layout.display = 'block'
+                iterative_params_box.layout.visibility = 'visible'
+                botao.description = "Resolver Sistema"
+                botao.layout.display = 'block'
+            elif metodo_selecionado == 'Eliminação de Gauss':
+                grid_linear.layout.display = 'block'
+                botao.description = "Resolver Sistema"
+                botao.layout.display = 'block'
+            elif metodo_selecionado == 'Fluxo de Potência (Setup)':
+                grid_fluxo_potencia.layout.display = 'block'
+            elif metodo_selecionado == 'Fluxo de Potência (Gauss-Jacobi)':
+                iterative_params_box.layout.visibility = 'visible'
+                botao.description = "Resolver Fluxo de Potência"
+                botao.layout.display = 'block'
+                with output_res:
+                    display(Markdown("Certifique-se de que os dados de barras e linhas foram inseridos e a **Matriz Ybus foi calculada** na aba 'Fluxo de Potência (Setup)' antes de resolver."))
+            elif metodo_selecionado == 'Carregar Dados (Excel)':
+                grid_excel_upload.layout.display = 'block'
+
+        metodo_dropdown.observe(on_method_change, names='value')
+
+        # --- Função Principal de Resolução ---
+        def resolver(_):
+            metodo = metodo_dropdown.value
+            output_res.clear_output()
+            with output_res:
+                display(Markdown(f"## 🔹 Passos da Resolução (Método: {metodo})"))
+
+                try:
+                    if metodo == 'Fluxo de Potência (Gauss-Jacobi)':
+                        global Ybus_global
+                        if Ybus_global is None or Ybus_global.shape[0] != n:
+                            display(Markdown("## ❌ ERRO: Ybus não calculada\nPor favor, vá para a aba 'Fluxo de Potência (Setup)' e clique em 'Calcular Matriz Ybus' primeiro."))
+                            return
+
+                        # Coleta os dados das barras da UI
+                        barras_data = []
+                        sb = sb_base.value
+                        for i in range(n):
+                            barra_dict = {
+                                'Nome': campos_nomes_barras[i].value,
+                                'Tipo': campos_tipos_barras[i].value,
+                                'V_mag': campos_V_mag[i].value,
+                                'V_ang': campos_V_ang[i].value,
+                                'Pg': campos_Pg[i].value,
+                                'Qg': campos_Qg[i].value,
+                                'Pl': campos_Pl[i].value,
+                                'Ql': campos_Ql[i].value,
+                                'Vb': campos_Vb_kV[i].value
+                            }
+                            barras_data.append(barra_dict)
+
+                        tol, max_iter = erro_box.value, max_iter_box.value
+                        tipo, solucao, dados = fluxo_gauss_jacobi(Ybus_global, barras_data, sb, tol, max_iter)
+                        x = solucao # para o plot
+
+                    elif metodo == 'Newton-Raphson':
+                        funcoes_str = [f.value for f in camposF if f.value]
+                        y_vetor = [y.value for y in camposY_newton]
+                        x0 = [x.value for x in camposX0]
+                        if len(funcoes_str) != n:
+                            display(Markdown("## ❌ ERRO NA ENTRADA\nPor favor, preencha todas as funções f(x)."))
+                            return
+                        tol, max_iter = erro_box.value, max_iter_box.value
+                        tipo, x, dados = newton_raphson_method_steps(funcoes_str, y_vetor, x0, tol, max_iter)
+                    else:
+                        A = np.array([[c.value for c in linha] for linha in camposA])
+                        y = np.array([c.value for c in camposY_linear])
+                        if metodo == 'Eliminação de Gauss':
+                            tipo, x, dados = gauss_elimination_steps_adaptado(A, y)
+                        else:
+                            tol, max_iter = erro_box.value, max_iter_box.value
+                            if metodo == 'Jacobi':
+                                tipo, x, dados = jacobi_method_steps(A, y, tol, max_iter)
+                            elif metodo == 'Gauss-Seidel':
+                                tipo, x, dados = gauss_seidel_method_steps(A, y, tol, max_iter)
+
+                except Exception as e:
+                    display(Markdown(f"## ❌ ERRO INESPERADO\nOcorreu uma falha durante a preparação ou execução.\n**Detalhe:** {e}"))
+                    return
+
+                # --- Exibição dos resultados ---
+                if isinstance(dados, pd.DataFrame):
+                    format_dict = {col: '{:,.6f}' for col in dados.columns if col != 'Iteração'}
+                    display(Markdown(dados.to_markdown(index=False, tablefmt="pipe", floatfmt=".6f")))
+                else:
+                    for s in dados: display(Markdown(s))
+
+                display(Markdown("--- \n## 🔹 Análise e Conclusão"))
+
+                if tipo == "convergiu":
+                    display(Markdown("O método **convergiu** para uma solução dentro da tolerância especificada."))
+                    if metodo == 'Fluxo de Potência (Gauss-Jacobi)':
+                        display(Markdown(f"## ✅ Solução (Vetor V complexo):\n"))
+                        df_sol = pd.DataFrame({
+                            'Barra': [b['Nome'] for b in barras_data],
+                            '|V| (pu)': np.abs(x),
+                            'Ângulo (graus)': np.angle(x, deg=True)
+                        })
+                        display(df_sol)
+                    else:
+                        display(Markdown(f"## ✅ Solução (vetor x):\n**x = {np.round(x, 6)}**"))
+
+                elif tipo == "solucao_unica":
+                    display(Markdown("O sistema é **consistente e determinado**."))
+                    display(Markdown(f"## ✅ Solução (vetor x):\n**x = {np.round(x, 6)}**"))
+
+                elif tipo == "nao_convergiu":
+                    display(Markdown("O método **não convergiu** dentro do número máximo de iterações."))
+                    if metodo == 'Fluxo de Potência (Gauss-Jacobi)':
+                        display(Markdown(f"## ⚠️ Última Solução Calculada (Vetor V complexo):\n"))
+                        df_sol = pd.DataFrame({
+                            'Barra': [b['Nome'] for b in barras_data],
+                            '|V| (pu)': np.abs(x),
+                            'Ângulo (graus)': np.angle(x, deg=True)
+                        })
+                        display(df_sol)
+                    else:
+                        display(Markdown(f"## ⚠️ Última Solução Calculada (vetor x):\n**x = {np.round(x, 6)}**"))
+
+                elif tipo == "erro_singular":
+                    display(Markdown("## ❌ ERRO NA EXECUÇÃO\nO método parou pois a **Matriz Jacobiana se tornou singular** (determinante zero), impossibilitando a continuação."))
+                elif tipo == "erro_nan":
+                    display(Markdown("## ❌ ERRO NUMÉRICO\nA solução divergiu, resultando em **valores inválidos (NaN ou Infinito)**. Verifique as equações ou o chute inicial."))
+                else:
+                    mensagens = {
+                        "inconsistente": "O sistema é **inconsistente** (sem solução).",
+                        "infinitas_solucoes": "O sistema é **consistente e indeterminado** (infinitas soluções).",
+                        "erro_pivo_zero": "## ❌ ERRO NA EXECUÇÃO\nO método não pôde ser concluído devido a um pivô zero. Verifique a matriz.",
+                        "erro_diag_zero": "## ❌ ERRO NA EXECUÇÃO\nO método não pôde ser concluído. Existe um zero na diagonal principal.",
+                        "erro_parse": "## ❌ ERRO NA ENTRADA\nVerifique a sintaxe das equações fornecidas.",
+                        "erro_numerico": "## ❌ ERRO NUMÉRICO\nOcorreu um erro de cálculo durante a iteração. Verifique as equações ou o chute inicial."
+                    }
+                    display(Markdown(mensagens.get(tipo, "Ocorreu um erro desconhecido.")))
+
+                # --- Geração do Gráfico ---
+                if tipo in ['convergiu', 'nao_convergiu', 'erro_nan'] and isinstance(dados, pd.DataFrame) and not dados.empty:
+                    display(Markdown("--- \n## 📈 Gráfico de Convergência"))
+                    dados_plot = dados.replace([np.inf, -np.inf], np.nan).dropna()
+
+                    if not dados_plot.empty:
+                        is_complex_plot = (metodo == 'Fluxo de Potência (Gauss-Jacobi)')
+                        plotar_convergencia(dados_plot, x, output_res, is_complex=is_complex_plot)
+                    else:
+                        display(Markdown("*(Não foi possível gerar o gráfico pois todos os resultados foram inválidos.)*"))
+
+                elif metodo == 'Eliminação de Gauss' and tipo == 'solucao_unica':
+                    display(Markdown("*(Um gráfico de convergência não é aplicável para o método direto de Eliminação de Gauss.)*"))
+
+        botao.on_click(resolver)
+
+        interface_completa = widgets.VBox([
+            grid_linear,
+            grid_newton,
+            grid_fluxo_potencia,
+            grid_excel_upload,
+            metodo_dropdown,
+            iterative_params_box,
+            botao,
+            output_res
+        ])
+        display(interface_completa)
+
+        # Chama a lógica de visibilidade inicial
+        on_method_change({'new': metodo_dropdown.value})
+
+
+# --- Função de Atualização da Interface ---
+# Preserva os DataFrames globais ao recriar a interface
+df_linhas_ = df_linhas.copy()
+df_barras_ = df_barras.copy()
+
+def atualizar_interface(change):
+    global df_linhas, df_barras
+
+    # Se os DFs globais não estiverem vazios, não os limpe.
+    # Eles serão usados para popular a nova interface.
+    if df_linhas.empty:
+        df_linhas = pd.DataFrame(columns=df_linhas_.columns)
+    if df_barras.empty:
+        df_barras = pd.DataFrame(columns=df_barras_.columns)
+
+    criar_interface(ordem_box.value)
+
+ordem_box.observe(atualizar_interface, names="value")
+
+# --- Exibe a Interface ---
+display(widgets.HTML("<h2>Calculadora de Sistemas de Equações e Fluxo de Potência</h2>"), ordem_box, output_interface)
+
+# Limpa os DFs globais *antes* da primeira criação
+df_linhas = pd.DataFrame(columns=df_linhas_.columns)
+df_barras = pd.DataFrame(columns=df_barras_.columns)
+Ybus_global = None
+criar_interface(ordem_box.value)
